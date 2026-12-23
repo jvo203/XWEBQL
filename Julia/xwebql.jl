@@ -2179,15 +2179,28 @@ function http_handle(stream::HTTP.Stream)
     end
 end
 
-function stop_http_server(server::HTTP.Server)
-    close_task = @async close(server)
+const SHUTDOWN_LOCK = ReentrantLock()
+shutdown_completed = false
 
-    if timedwait(() -> istaskdone(close_task), 5.0; pollint=0.1) == :timed_out
-        @warn "HTTP server graceful shutdown timed out; closing active connections"
-        HTTP.forceclose(server)
+# Called by both main() and the exit hook, whichever comes first. The other one waits: the process would
+# otherwise exit in the middle of the cleanup.
+function shutdown_server()
+    global running, http_server, shutdown_completed
+
+    lock(SHUTDOWN_LOCK) do
+        shutdown_completed && return
+        running = false
+
+        try
+            # WebSockets stay open for hours, do not wait for them longer than this
+            isnothing(http_server) || close(http_server; timeout=5)
+        catch e
+            @warn "HTTP server shutdown failed" exception = e
+        finally
+            shutdown_completed = true
+            exitFunc()
+        end
     end
-
-    wait(close_task)
 end
 
 function main(args=ARGS)
@@ -2288,30 +2301,20 @@ function main(args=ARGS)
 
     host = Sockets.IPv4(0)
     running = true
-    Base.exit_on_sigint(false)
 
     gc_task = @async garbage_collector(XOBJECTS, XLOCK, TIMEOUT)
     http_server = nothing
 
-    try
-        http_server = HTTP.listen!(http_handle, string(host), UInt16(HTTP_PORT))
-        wait(gc_task)
-    catch e
-        if e isa InterruptException
-            running = false
-        else
-            @warn(e)
-            rethrow()
-        end
-    finally
-        try
-            if !isnothing(http_server)
-                stop_http_server(http_server)
-            end
-        finally
-            exitFunc()
-        end
-    end
+    # Julia runs the exit hooks upon SIGINT and SIGTERM. An InterruptException would be thrown into an
+    # arbitrary task instead, which might ignore it.
+    Base.exit_on_sigint(true)
+    atexit(shutdown_server)
+
+    http_server = HTTP.listen!(http_handle, string(host), UInt16(HTTP_PORT))
+
+    # until /exit
+    wait(gc_task)
+    shutdown_server()
 end
 
 if abspath(PROGRAM_FILE) == abspath(@__FILE__)
