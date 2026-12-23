@@ -248,8 +248,6 @@ contains
       !change_points = [unique(1), change_points, unique(L)]
       !print *, '[FORTRAN] change_points:', change_points, 'length:', size(change_points)
 
-      ! a placeholder for the time being
-      allocate(blocks)
       blocks => build_blocks(unique, change_points, weights)
       parallel_bayesian_binning = c_loc(blocks)
 
@@ -268,6 +266,14 @@ contains
       integer :: len
 
       len = size(change_points)
+
+      ! too few events to form a single bin
+      if (len .lt. 2) then
+         allocate(blocks)
+         blocks = BayesHistogram(c_null_ptr, c_null_ptr, c_null_ptr, c_null_ptr, 0)
+         return
+      end if
+
       allocate(edges(len), source=change_points)
       allocate(centers(len-1), heights(len-1), widths(len-1))
 

@@ -15,6 +15,7 @@ using UUIDs
 #using .BayesHistogram
 
 include("FORTRAN.jl")
+include("request_guard.jl")
 
 struct FastBayesHistogram
     edges::Ptr{Float32}
@@ -79,6 +80,24 @@ const XRISM_XTEND_PI2eV = 6.0f0
 @enum Quality low medium high
 @enum Beam CIRCLE SQUARE # "square" is a reserved Julia function
 
+# never eval() any strings received from the clients
+function parse_quality(s)::Quality
+    s == "low" && return low
+    s == "high" && return high
+    return medium
+end
+
+function parse_beam(s)::Beam
+    name = lowercase(string(s))
+    name == "circle" && return CIRCLE
+    name == "square" && return SQUARE
+    error("an unknown beam shape")
+end
+
+cache_filename(uri::String) = XCACHE * "/" * string(uuid5(UUIDs.namespace_url, uri)) * ".jls"
+
+strip_file_scheme(uri::String) = String(chopprefix(uri, "file://"))
+
 function serialize_dataset(x)
     global XCACHE
     local filename
@@ -89,9 +108,7 @@ function serialize_dataset(x)
         println("Serializing $(x.id) :: $(x.uri)...")
 
         try
-            # create a v5 UUID from the uri
-            uuid = uuid5(UUIDs.namespace_url, x.uri)
-            filename = XCACHE * "/" * string(uuid) * ".jls"
+            filename = cache_filename(x.uri)
         catch e
             println("Failed to create a UUID from $(x.uri): $e")
             return
@@ -99,13 +116,16 @@ function serialize_dataset(x)
 
         # only serialise if the cache file does not exist
         if !isfile(filename)
+            # an interrupted write must not leave a truncated cache file behind
+            tmp = filename * "." * string(uuid4()) * ".tmp"
+
             try
-                serialize(filename, x)
+                serialize(tmp, x)
+                mv(tmp, filename, force=true)
                 println("Serialized $(x.id) :: $(x.uri) to $filename")
             catch e
                 println("Failed to serialize a dataset: $e")
-                # remove the file if it exists
-                rm(filename, force=true)
+                rm(tmp, force=true)
             end
         end
     end
@@ -224,6 +244,23 @@ function insert_dataset(dataset::XDataSet, xobjects, xlock)
     end
 end
 
+"""
+Inserts a dataset unless a concurrent request has already done so (failed datasets are replaced).
+Returns the dataset in use and whether it is the new one.
+"""
+function get_or_insert_dataset(dataset::XDataSet, xobjects, xlock)
+    lock(xlock) do
+        existing = get(xobjects, dataset.id, nothing)
+
+        if !isnothing(existing) && !has_error(existing)
+            return existing, false
+        end
+
+        xobjects[dataset.id] = dataset
+        return dataset, true
+    end
+end
+
 function get_dataset(datasetid::String, xobjects, xlock)::XDataSet
     local dataset::XDataSet
 
@@ -255,40 +292,27 @@ end
 function garbage_collector(xobjects, xlock, timeout::Int64)
     global running
 
-    if timeout <= 0
-        return
-    end
-
     try
         while running
             sleep(10)
 
-            purged = false
+            # a non-positive timeout: keep the datasets forever
+            timeout > 0 || continue
 
-            # purge datasets
-            for (datasetid, xobject) in xobjects
-                elapsed = get_elapsed(xobject)
-
-                if elapsed > timeout
-                    println("Purging a dataset '$datasetid' ...")
-
-                    lock(xlock)
-
-                    try
-                        xobject = pop!(XOBJECTS, datasetid)
-                        println("Removed '$(xobject.id)' .")
-                        finalize(xobject)
-                    catch e
-                        println("Failed to remove a dataset: $e")
-                    finally
-                        unlock(xlock)
-                    end
-
-                    purged = true
-                end
+            # the requests modify the dictionary at the same time, do not iterate over it without a lock
+            expired = lock(xlock) do
+                ids = [id for (id, xobject) in xobjects if get_elapsed(xobject) > timeout]
+                [pop!(xobjects, id) for id in ids]
             end
 
-            if purged
+            for xobject in expired
+                println("Purging a dataset '$(xobject.id)' ...")
+                finalize(xobject)
+            end
+
+            if !isempty(expired)
+                expired = nothing
+
                 # do not wait, trigger garbage collection *NOW*
                 GC.gc()
 
@@ -313,11 +337,11 @@ function load_events(xdataset::XDataSet)
     local f, uri
 
     uri = xdataset.uri
+    download = ""
 
     println("loading $uri::$(xdataset.id)")
 
-    # check if the uri starts with "http" or "ftp"
-    if startswith(uri, "http") || startswith(uri, "ftp")
+    if is_http_url(uri)
         try
             function download_progress(total::Integer, progress::Integer)
                 println("$(xdataset.id) :: downloaded: $progress / $total")
@@ -331,14 +355,22 @@ function load_events(xdataset::XDataSet)
                 end
             end
 
-            f = FITS(Downloads.download(uri, progress=download_progress))
+            download = safe_download(uri, progress=download_progress)
         catch e
             println("Failed to download events: $e")
             xdataset.has_error[] = true
             return
         end
-    else
-        f = FITS(uri)
+    end
+
+    try
+        # the extended CFITSIO syntax "file(copy)[filter]" can write files, do not interpret the names
+        f = FITS(download != "" ? download : strip_file_scheme(uri), extendedparser=false)
+    catch e
+        println("Failed to open events: $e")
+        xdataset.has_error[] = true
+        rm(download, force=true)
+        return
     end
 
     xdataset.total[] = 1
@@ -375,9 +407,9 @@ function load_events(xdataset::XDataSet)
         xdataset.has_error[] = true
     finally
         update_timestamp(xdataset)
+        close(f)
+        rm(download, force=true)
     end
-
-    close(f)
 end
 
 function getImageSpectrum(xobject::XDataSet, width::Integer, height::Integer)
@@ -427,8 +459,8 @@ function getImageSpectrum(xobject::XDataSet, width::Integer, height::Integer)
     end
 
     if scale < 1.0
-        image_width = floor(Integer, scale * inner_width)
-        image_height = floor(Integer, scale * inner_height)
+        image_width = max(1, floor(Integer, scale * inner_width))
+        image_height = max(1, floor(Integer, scale * inner_height))
         bDownsize = true
     else
         image_width = inner_width
@@ -472,8 +504,8 @@ function getImage(xobject::XDataSet)
 
     edges = ((xmin-0.5):1:(xmax+0.5), (ymin-0.5):1:(ymax+0.5))
 
-    # make a mask
-    mask = [energy[i] <= MAXIMUM_ENERGY for i = 1:length(x)]
+    # make a mask (energy is a natural logarithm of eV)
+    mask = [energy[i] <= log(MAXIMUM_ENERGY) for i = 1:length(x)]
 
     # filter the x, y, energy arrays using the mask
     x = x[mask]
@@ -862,7 +894,7 @@ function getHeader(
     try
         CUNIT1 = getKeyValueByComment(xobject.header, "X units")
     catch _
-        CUNIT1 = NaN
+        CUNIT1 = ""
     end
 
     try
@@ -880,7 +912,7 @@ function getHeader(
     try
         CTYPE1 = getKeyValueByComment(xobject.header, "X coordinate type")
     catch _
-        CTYPE1 = NaN
+        CTYPE1 = ""
     end
 
     println(
@@ -896,7 +928,7 @@ function getHeader(
     try
         CUNIT2 = getKeyValueByComment(xobject.header, "Y units")
     catch _
-        CUNIT2 = NaN
+        CUNIT2 = ""
     end
 
     try
@@ -914,7 +946,7 @@ function getHeader(
     try
         CTYPE2 = getKeyValueByComment(xobject.header, "Y coordinate type")
     catch _
-        CTYPE2 = NaN
+        CTYPE2 = ""
     end
 
     println(
@@ -1078,9 +1110,9 @@ function getHeader(
     BITPIX = new_header["BITPIX"]
 
     # estimate the filesize
-    filesize = convert(Int64, width * height * NAXIS3 * BITPIX / 8)
+    filesize = convert(Int64, width * height * NAXIS3 * abs(BITPIX) / 8) # BITPIX < 0: floating-point
 
-    dict = Dict(
+    dict = Dict{String,Any}(
         "width" => width,
         "height" => height,
         "depth" => NAXIS3,
@@ -1112,6 +1144,13 @@ function getHeader(
         "DATEOBS" => DATEOBS,
         "TIMESYS" => TIMESYS,
     )
+
+    # there is no NaN in JSON
+    for (key, value) in dict
+        if value isa AbstractFloat && !isfinite(value)
+            dict[key] = nothing
+        end
+    end
 
     write(buf, JSON.json(dict))
     json = String(take!(buf))
@@ -1196,13 +1235,13 @@ hdrval_repr(v::Union{AbstractFloat,Integer}) = string(v)
 function write_html_header(io::IO, hdr::FITSHeader)
     n = length(hdr)
     for i = 1:n
-        @printf io "%-8s" hdr.keys[i]
+        print(io, html_escape(rpad(hdr.keys[i], 8)))
         if isnothing(hdr.values[i])
             print(io, "                      ")
             rc = 50  # remaining characters on line
         elseif hdr.values[i] isa String
             val = hdrval_repr(hdr.values[i])
-            @printf io "= %-20s" val
+            print(io, "= ", html_escape(rpad(val, 20)))
             rc = length(val) <= 20 ? 50 : 70 - length(val)
         else
             val = hdrval_repr(hdr.values[i])
@@ -1211,7 +1250,7 @@ function write_html_header(io::IO, hdr::FITSHeader)
         end
 
         if length(hdr.comments[i]) > 0
-            @printf io " / %s" hdr.comments[i][1:min(rc-3, end)]
+            print(io, " / ", html_escape(first(hdr.comments[i], max(rc - 3, 0))))
         end
         i != n && println(io, "<br/>") # HTML line break
     end
@@ -1249,16 +1288,15 @@ function getViewportSpectrum(x, y, energy, req, num_channels::Integer)
     println("height: ", height)
     println("dx: ", dx)
 
-    quality::Quality = medium # by default use medium quality
-    try
-        quality = eval(Meta.parse(req["quality"]))
-    catch _
-    end
+    quality = parse_quality(get(req, "quality", "medium"))
 
     println("quality: ", quality)
 
-    beam = eval(Meta.parse(uppercase(req["beam"])))
+    beam = parse_beam(req["beam"])
     println("beam: ", beam)
+
+    # viewport dimensions
+    dimx, dimy = check_image_range(x1, x2, y1, y2)
 
     # calculate the centre and squared radius
     cx = abs(x1 + x2) >> 1
@@ -1273,10 +1311,6 @@ function getViewportSpectrum(x, y, energy, req, num_channels::Integer)
 
     println("log-energy start: ", energy_start)
     println("log-energy_end: ", energy_end)
-
-    # viewport dimensions
-    dimx = abs(x2 - x1 + 1)
-    dimy = abs(y2 - y1 + 1)
 
     println("dimx: $dimx, dimy: $dimy")
 
@@ -1302,8 +1336,8 @@ function getViewportSpectrum(x, y, energy, req, num_channels::Integer)
                 println("scale: ", scale)
 
                 if scale < 1.0
-                    image_width = floor(Integer, scale * dimx)
-                    image_height = floor(Integer, scale * dimy)
+                    image_width = max(1, floor(Integer, scale * dimx))
+                    image_height = max(1, floor(Integer, scale * dimy))
                     bDownsize = true
                 else
                     image_width = dimx
@@ -1364,44 +1398,53 @@ function getViewportSpectrum(x, y, energy, req, num_channels::Integer)
     end
 
     # get the spectrum
-    if beam == CIRCLE
-        @time spectrum = getCircleSpectrum(
-            x,
-            y,
-            energy,
-            energy_start,
-            energy_end,
-            cx,
-            cy,
-            r2,
-            num_channels,
-        )
-    elseif beam == SQUARE
-        @time spectrum = getSquareSpectrum(
-            x,
-            y,
-            energy,
-            energy_start,
-            energy_end,
-            x1,
-            x2,
-            y1,
-            y2,
-            num_channels,
-        )
+    # (there may be no events there, in which case still return the viewport)
+    spectrum = nothing
+
+    try
+        if beam == CIRCLE
+            @time spectrum = getCircleSpectrum(
+                x,
+                y,
+                energy,
+                energy_start,
+                energy_end,
+                cx,
+                cy,
+                r2,
+                num_channels,
+            )
+        elseif beam == SQUARE
+            @time spectrum = getSquareSpectrum(
+                x,
+                y,
+                energy,
+                energy_start,
+                energy_end,
+                x1,
+                x2,
+                y1,
+                y2,
+                num_channels,
+            )
+        end
+    catch e
+        println(e)
     end
 
-    spec_resp = IOBuffer()
+    if !isnothing(spectrum)
+        spec_resp = IOBuffer()
 
-    # compress with bzip2 (more efficient than LZ4HC)
-    level = 1
+        # compress with bzip2 (more efficient than LZ4HC)
+        level = 1
 
-    if image
-        level = 9
+        if image
+            level = 9
+        end
+
+        @time compressed_spectrum = transcode(Bzip2Compressor(blocksize100k=level), spectrum) # do it fast (in real-time)    
+        write(spec_resp, compressed_spectrum)
     end
-
-    @time compressed_spectrum = transcode(Bzip2Compressor(blocksize100k=level), spectrum) # do it fast (in real-time)    
-    write(spec_resp, compressed_spectrum)
 
     if image
         wait(image_task)
@@ -1433,6 +1476,8 @@ function getVideoFrame(
     x2 = offsetx + inner_width - 1
     y1 = offsety
     y2 = offsety + inner_height - 1
+
+    check_image_range(x1, x2, y1, y2)
 
     frame_pixels, frame_mask, _, _ = getViewport(
         x,

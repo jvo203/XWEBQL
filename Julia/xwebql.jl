@@ -88,6 +88,13 @@ function parse_commandline(args=ARGS)
         help = "an HTTP listening port, defaults to 8080. The port can also be specified in the .ini config file. Any config file will override this command-line argument."
         arg_type = Int
         default = 8080
+        "--allow-private-urls"
+        help = "allow url= downloads from private / loopback addresses (also needed when downloading through a private HTTP proxy). Can be set in the config file: allow_private_urls=true"
+        action = :store_true
+        "--allow-host"
+        help = "an additional host name under which the local version may be accessed; can be repeated. In the config file: allow_host=name1,name2"
+        action = :append_arg
+        metavar = "NAME"
     end
 
     return parse_args(args, s)
@@ -118,7 +125,7 @@ const SERVER_STRING =
         string(VERSION_SUB)
 
 const WASM_VERSION = "26.12.23.0"
-const VERSION_STRING = "J/SV2026-11-11.0-BETA"
+const VERSION_STRING = "J/SV2026-12-23.0-BETA"
 
 const ZFP_HIGH_PRECISION = 16
 const ZFP_MEDIUM_PRECISION = 11
@@ -141,6 +148,22 @@ include("xevent.jl")
 XOBJECTS = Dict{String,XDataSet}()
 XLOCK = ReentrantLock()
 
+# SQLite connections must not be shared by concurrent queries
+const ATOMDB_LOCK = ReentrantLock()
+
+# the browser sends only short JSON messages
+const MAX_WS_MESSAGE = 64 * 1024
+
+# a plain-text response
+function respond(http::HTTP.Stream, status::Integer, text::AbstractString)
+    HTTP.setstatus(http, status)
+    HTTP.setheader(http, "Content-Type" => "text/plain; charset=utf-8")
+    HTTP.setheader(http, "X-Content-Type-Options" => "nosniff")
+    HTTP.startwrite(http)
+    HTTP.write(http, text)
+    return nothing
+end
+
 function get_jvo_path(
     datasetid,
     host::String,
@@ -152,6 +175,11 @@ function get_jvo_path(
 )
     local url::String, sql::String
     local conn
+
+    # these become a part of the connection URL / an SQL statement
+    if db == "" || !is_valid_mission(db) || !is_valid_mission(table)
+        error("invalid database or table names")
+    end
 
     url = "postgresql://" * user
 
@@ -169,13 +197,13 @@ function get_jvo_path(
 
     conn = LibPQ.Connection(url) # this will throw an error upon failure
 
-    sql = "SELECT path FROM " * table * " WHERE data_id = '" * datasetid * "';"
-    println(sql)
+    sql = "SELECT path FROM " * table * " WHERE data_id = \$1;"
+    println(sql, " ", datasetid)
 
     filepath = ""
 
     try
-        result = execute(conn, sql)
+        result = execute(conn, sql, [datasetid])
         data = columntable(result)
         path = data[:path][1]
 
@@ -199,13 +227,6 @@ function get_jvo_path(
 end
 
 function streamFile(http::HTTP.Stream, path::String)
-    # strip out a question mark (if there is any)
-    pos = findlast("?", path)
-
-    if !isnothing(pos)
-        path = SubString(path, 1:(pos[1]-1))
-    end
-
     # cache a response
     headers = ["Cache-Control" => "public, max-age=86400"]
 
@@ -262,13 +283,6 @@ function streamFile(http::HTTP.Stream, path::String)
         push!(headers, "Content-Type" => "video/mp4")
     end
 
-    if !isfile(path)
-        HTTP.setstatus(http, 404)
-        HTTP.startwrite(http)
-        HTTP.write(http, "$path Not Found.")
-        return nothing
-    end
-
     body = try
         read(path)
     catch e
@@ -296,6 +310,9 @@ function streamDirectory(http::HTTP.Stream)
     request::HTTP.Request = http.message
     read(http)
     closeread(http)
+
+    # the public server must not reveal its filesystem
+    LOCAL_VERSION || return respond(http, 404, "Not Found")
 
     @show request.target
 
@@ -409,27 +426,15 @@ function exitFunc()
     remove_symlinks()
 
     # empty XOBJECTS
-    for (key, value) in XOBJECTS
-        println("Purging a dataset '$key' ...")
-        println("id: $(value.id), uri: $(value.uri)")
+    xobjects = lock(XLOCK) do
+        values_ = collect(values(XOBJECTS))
+        empty!(XOBJECTS)
+        values_
+    end
 
-        lock(XLOCK)
-
-        try
-            xobject = pop!(XOBJECTS, key)
-            println("Removed '$(xobject.id)' .")
-            finalize(xobject)
-        catch e
-            println("Failed to remove a dataset: $e")
-        finally
-            unlock(XLOCK)
-        end
-
-        # do not wait, trigger garbage collection *NOW*
-        GC.gc()
-
-        # yet another run to trigger finalizers ...
-        GC.gc()
+    for xobject in xobjects
+        # finalizers are asynchronous, the process would exit before they complete
+        serialize_dataset(xobject)
     end
 
     @info "XWEBQL shutdown completed."
@@ -440,9 +445,16 @@ running = false
 
 function gracefullyShutdown(http::HTTP.Stream)
     global running
-    running = false
 
     HTTP.closeread(http)
+
+    # not for the public; an <img src="http://localhost:8080/exit"> in another website does not count either
+    if !LOCAL_VERSION ||
+       HTTP.header(http.message, "Sec-Fetch-Site", "none") in ("cross-site", "same-site")
+        return respond(http, 404, "Not Found")
+    end
+
+    running = false
 
     HTTP.setstatus(http, 200)
     HTTP.startwrite(http)
@@ -455,25 +467,16 @@ function streamDocument(http::HTTP.Stream)
     read(http)
     HTTP.closeread(http)
 
-    # prevent a simple directory traversal
-    if occursin("../", request.target) || occursin("..\\", request.target)
-        HTTP.setstatus(http, 404)
-        HTTP.startwrite(http)
-        HTTP.write(http, "Not Found")
-        return nothing
-    end
+    target = first(split(request.target, '?'))
 
-    path = HT_DOCS * HTTP.unescapeuri(request.target)
-
-    if request.target == "/"
-        if LOCAL_VERSION
-            path *= "index.html"
-        else
-            path *= "test.html"
-        end
+    if target == "/"
+        target = LOCAL_VERSION ? "/index.html" : "/test.html"
     else
         println("HTTP request '$(request.target)'")
     end
+
+    path = resolve_document(HT_DOCS, target)
+    isnothing(path) && return respond(http, 404, "Not Found")
 
     return streamFile(http, path)
 end
@@ -520,10 +523,7 @@ function streamHeartBeat(http::HTTP.Stream)
     HTTP.closeread(http)
 
     timestamp = HTTP.URIs.splitpath(HTTP.unescapeuri(request.target))[3]
-    HTTP.setstatus(http, 200)
-    HTTP.startwrite(http)
-    HTTP.write(http, timestamp)
-    return nothing
+    return respond(http, 200, timestamp)
 end
 
 function streamProgress(http::HTTP.Stream)
@@ -566,6 +566,32 @@ function streamProgress(http::HTTP.Stream)
     return nothing
 end
 
+# try to restore a dataset from the cache, create a new dataset upon any failure
+function open_dataset(datasetid::String, uri::String)
+    filename = cache_filename(uri)
+
+    if isfile(filename)
+        try
+            path = strip_file_scheme(uri)
+
+            if isfile(path) && mtime(path) > mtime(filename)
+                error("the FITS file has been modified")
+            end
+
+            xdataset = deserialize(filename)::XDataSet
+            xdataset.id = datasetid # older cache files contain a file name
+            update_timestamp(xdataset)
+            println("Restored $uri from cache.")
+            return xdataset
+        catch e
+            println("Discarding a cached copy of $uri: $e")
+            rm(filename, force=true)
+        end
+    end
+
+    return XDataSet(datasetid, uri)
+end
+
 function streamXEvents(http::HTTP.Stream)
     global XOBJECTS, XLOCK
     local xdataset
@@ -579,6 +605,7 @@ function streamXEvents(http::HTTP.Stream)
     HTTP.closeread(http)
 
     root_path = HTTP.URIs.splitpath(request.target)[1]
+    is_valid_root_path(root_path) || return respond(http, 404, "Not Found")
 
     params = HTTP.queryparams(HTTP.URI(request.target))
 
@@ -630,84 +657,82 @@ function streamXEvents(http::HTTP.Stream)
     println("dataset: \"$dataset\"")
     println("ext: \"$ext\"")
 
-    # only display a progress bar for external downloads
-    data_has_events = true
+    if !LOCAL_VERSION
+        # only plain file names from XHOME or the JVO database
+        dir = ""
 
-    if !dataset_exists(dataset, XOBJECTS, XLOCK)
-        if uri == ""
-            if dir != ""
-                uri = "file://" * dir * "/" * dataset
+        if uri == "" && !is_valid_dataset(dataset)
+            return respond(http, 400, "Invalid dataset")
+        end
+    end
 
-                if ext != ""
-                    uri *= "." * ext
-                end
-            else
-                uri = XHOME
+    is_valid_mission(mission) || return respond(http, 400, "Invalid mission")
 
-                if mission != ""
-                    # convert mission to uppercase
-                    uri *= "/" * uppercase(mission)
-                end
+    if uri != ""
+        is_http_url(uri) ||
+            return respond(http, 400, "Only http:// and https:// URLs are supported")
+    else
+        if dir != ""
+            path = dir * "/" * dataset
 
-                uri *= "/" * dataset
-
-                if !isfile(uri)
-                    # get the JVO path from the database
-                    try
-                        uri = get_jvo_path(
-                            dataset,
-                            DB_HOST,
-                            DB_PORT,
-                            DB_USER,
-                            DB_PASSWORD,
-                            lowercase(mission),
-                            "meta_251002",
-                        )
-                    catch err
-                        println("cannot get the JVO path from the database:", err)
-                    end
-                end
-
-                uri = "file://" * uri
+            if ext != ""
+                path *= "." * ext
             end
         else
-            # extract the dataset name from the URI, take the string after the last slash
-            dataset = String(split(uri, "/")[end])
-            data_has_events = false
+            path = XHOME
+
+            if mission != ""
+                # convert mission to uppercase
+                path *= "/" * uppercase(mission)
+            end
+
+            path *= "/" * dataset
+
+            if !isfile(path)
+                # get the JVO path from the database
+                try
+                    path = get_jvo_path(
+                        dataset,
+                        DB_HOST,
+                        DB_PORT,
+                        DB_USER,
+                        DB_PASSWORD,
+                        lowercase(mission),
+                        "meta_251002",
+                    )
+                catch err
+                    println("cannot get the JVO path from the database:", err)
+                end
+            end
         end
 
-        # try to restore a dataset from the cache, create a new dataset upon any failure
-        try
-            # create a v5 UUID from the uri
-            uuid = uuid5(UUIDs.namespace_url, uri)
-            filename = XCACHE * "/" * string(uuid) * ".jls"
-            # deserialize the dataset
-            xdataset = deserialize(filename)
-            update_timestamp(xdataset)
-            data_has_events = has_events(xdataset)
-            println("Restored $dataset from cache.")
-        catch e
-            println("Failed to deserialize $dataset: $e")
-            # create a new dataset from scratch
-            xdataset = XDataSet(dataset, uri)
-        finally
+        isfile(path) || return respond(http, 404, "Dataset Not Found")
+        uri = "file://" * path
+    end
+
+    # file names are not unique, identify the datasets by their full location
+    datasetid = string(uuid5(UUIDs.namespace_url, uri))
+    xdataset = get_dataset(datasetid, XOBJECTS, XLOCK)
+
+    if xdataset.id == "" || has_error(xdataset)
+        xdataset, is_new =
+            get_or_insert_dataset(open_dataset(datasetid, uri), XOBJECTS, XLOCK)
+
+        if is_new
             # attach a finalizer to clean up resources / serialize when the object is removed from XOBJECTS
             finalizer(finale, xdataset)
-        end
 
-        # insert the dataset into the global list
-        insert_dataset(xdataset, XOBJECTS, XLOCK)
-
-        # start a new event processing thread
-        if (!has_events(xdataset))
-            Threads.@spawn load_events(xdataset)
+            # start a new event processing thread
+            if !has_events(xdataset)
+                Threads.@spawn load_events(xdataset)
+            end
         end
-    else
-        # update_timestamp and data_has_events
-        xdataset = get_dataset(dataset, XOBJECTS, XLOCK)
-        update_timestamp(xdataset)
-        data_has_events = has_events(xdataset)
     end
+
+    update_timestamp(xdataset)
+
+    # only display a progress bar for external downloads
+    data_has_events = has_events(xdataset) || !is_http_url(uri)
 
     println("data_has_events: $data_has_events")
 
@@ -729,7 +754,7 @@ function streamXEvents(http::HTTP.Stream)
     )
     write(
         html,
-        "<script src=\"//cdnjs.cloudflare.com/ajax/libs/numeral.js/2.0.6/numeral.min.js\"></script>\n",
+        "<script src=\"https://cdnjs.cloudflare.com/ajax/libs/numeral.js/2.0.6/numeral.min.js\"></script>\n",
     )
     write(
         html,
@@ -942,14 +967,8 @@ function streamXEvents(http::HTTP.Stream)
     # HTML content    
     write(html, "<title>XWEBQL</title></head><body>\n")
     write(html, "<div id='htmlData' style='width: 0; height: 0;' ")
-    write(html, "data-datasetId='$dataset' ")
+    write(html, "data-datasetId='$(html_escape(datasetid))' ")
     write(html, "data-root-path='/$root_path/' ")
-
-    if !LOCAL_VERSION
-        write(html, "data-root-path='/$root_path/' ")
-    else
-        write(html, "data-root-path='/' ")
-    end
 
     write(
         html,
@@ -1088,17 +1107,22 @@ function streamSpectralLines(http::HTTP.Stream)
     println("get_atomdb::$datasetid; [$ene_start, $ene_end] [keV]")
 
     # fetch the molecules from AtomDB
-    strSQL = "SELECT * FROM lines WHERE energy>=$ene_start AND energy<=$ene_end;"
+    strSQL = "SELECT * FROM lines WHERE energy>=? AND energy<=?;"
 
     has_lines = false
     resp = IOBuffer()
     write(resp, "{\"lines\" : [")
 
     try
-        for row in SQLite.DBInterface.execute(atom_db, strSQL)
-            has_lines = true
-            json = JSON.json(row)
-            write(resp, json, ",")
+        lock(ATOMDB_LOCK) do
+            # the same decimal values as displayed (Float32 -> Float64 conversion is not exact)
+            limits = parse.(Float64, string.((ene_start, ene_end)))
+
+            for row in SQLite.DBInterface.execute(atom_db, strSQL, limits)
+                has_lines = true
+                json = JSON.json(row)
+                write(resp, json, ",")
+            end
         end
     catch e
         println("streamSpectralLines::$e")
@@ -1148,7 +1172,6 @@ function streamImageSpectrum(http::HTTP.Stream)
     # println(params)    
 
     datasetid = ""
-    quality::Quality = medium
     width::Integer = 0
     height::Integer = 0
     fetch_data::Bool = false
@@ -1165,10 +1188,7 @@ function streamImageSpectrum(http::HTTP.Stream)
         return nothing
     end
 
-    try
-        quality = eval(Meta.parse(params["quality"]))
-    catch _
-    end
+    quality = parse_quality(get(params, "quality", "medium"))
 
     try
         fetch_data = parse(Bool, params["fetch_data"])
@@ -1244,7 +1264,7 @@ function streamImageSpectrum(http::HTTP.Stream)
 
         if fetch_data
             # JSON
-            json_len = length(json)
+            json_len = sizeof(json)
             compressed_json = lz4_hc_compress(Vector{UInt8}(json))
             compressed_len = length(compressed_json)
 
@@ -1253,7 +1273,7 @@ function streamImageSpectrum(http::HTTP.Stream)
             write(response, compressed_json)
 
             # FITS HEADER
-            header_len = length(header)
+            header_len = sizeof(header)
             compressed_header = lz4_hc_compress(Vector{UInt8}(header))
             compressed_len = length(compressed_header)
 
@@ -1334,7 +1354,7 @@ function ws_coroutine(ws, ids)
     energy = nothing
 
     # HEVC
-    local param, encoder, picture, luma, alpha
+    local param, encoder, picture, encoder_size
     local filter::KalmanFilter, ts
 
     local video_mtx = ReentrantLock()
@@ -1342,6 +1362,30 @@ function ws_coroutine(ws, ids)
     param = C_NULL
     encoder = C_NULL
     picture = C_NULL
+    encoder_size = (0, 0)
+
+    # the encoding threads may still be running, wait for them before releasing anything
+    function release_encoder()
+        lock(video_mtx) do
+            if encoder ≠ C_NULL
+                ccall((:x265_encoder_close, libx265), Cvoid, (Ptr{Cvoid},), encoder)
+                encoder = C_NULL
+                @info "cleaned up the x265 encoder"
+            end
+
+            if picture ≠ C_NULL
+                ccall((:x265_picture_free, libx265), Cvoid, (Ptr{Cvoid},), picture)
+                picture = C_NULL
+                @info "cleaned up the x265 picture"
+            end
+
+            if param ≠ C_NULL
+                ccall((:x265_param_free, libx265), Cvoid, (Ptr{Cvoid},), param)
+                param = C_NULL
+                @info "cleaned up x265 parameters"
+            end
+        end
+    end
 
     datasetid = String(ids[1])
 
@@ -1358,26 +1402,21 @@ function ws_coroutine(ws, ids)
     @info "Started a websocket coroutine for $datasetid" ws
 
     # an outgoing queue for messages to be sent
-    outgoing = RemoteChannel(() -> Channel{Any}(32))
-    sent_task = @async while true
-        try
-            msg = take!(outgoing)
-
-            if typeof(msg) == IOBuffer
+    outgoing = Channel{Any}(32)
+    sent_task = @async try
+        for msg in outgoing
+            if msg isa IOBuffer
                 msg = take!(msg)
             end
 
-            if !websocket_send_guarded(ws, msg)
-                break
-            end
-        catch e
-            if isa(e, InvalidStateException) && e.state == :closed
-                println("sent task completed")
-                break
-            else
-                println(e)
-            end
+            websocket_send_guarded(ws, msg) || break
         end
+    catch e
+        println(e)
+    finally
+        # nobody would empty the queue any more, do not let the producers block forever
+        close(outgoing)
+        println("sent task completed")
     end
 
     viewport_requests = Channel{Dict{String,Any}}(32)
@@ -1543,6 +1582,9 @@ function ws_coroutine(ws, ids)
                     t_keyframe = $keyframe
                     t_fill = $fill
 
+                    # do not share the buffers with the other threads
+                    local luma, alpha
+
                     try
                         # get a video frame                        
                         elapsed = @elapsed luma, alpha = getVideoFrame(
@@ -1576,95 +1618,92 @@ function ws_coroutine(ws, ids)
                             "; elapsed: $elapsed [ms]",
                         )
 
-                        lock(video_mtx)
+                        lock(video_mtx) do
+                            # the video may have been re-initialised with different dimensions in the meantime
+                            if picture != C_NULL && size(luma) == size(alpha) == encoder_size
+                                # update the x265_picture structure                
+                                picture_jl = x265_picture(picture)
+                                picture_jl.bitDepth = 8
 
-                        if picture != C_NULL
-                            # update the x265_picture structure                
-                            picture_jl = x265_picture(picture)
-                            picture_jl.bitDepth = 8
+                                picture_jl.planeR = pointer(luma)
+                                picture_jl.strideR = strides(luma)[2]
 
-                            picture_jl.planeR = pointer(luma)
-                            picture_jl.strideR = strides(luma)[2]
+                                picture_jl.planeG = pointer(alpha)
+                                picture_jl.strideG = strides(alpha)[2]
 
-                            picture_jl.planeG = pointer(alpha)
-                            picture_jl.strideG = strides(alpha)[2]
+                                picture_jl.planeB = pointer(alpha)
+                                picture_jl.strideB = strides(alpha)[2]
 
-                            picture_jl.planeB = pointer(alpha)
-                            picture_jl.strideB = strides(alpha)[2]
+                                # sync the Julia structure back to C
+                                unsafe_store!(Ptr{x265_picture}(picture), picture_jl)
 
-                            # sync the Julia structure back to C
-                            unsafe_store!(Ptr{x265_picture}(picture), picture_jl)
+                                if encoder != C_NULL
+                                    # HEVC-encode the luminance and alpha channels
+                                    iNal = Ref{Cint}(0)
+                                    pNals = Ref{Ptr{Cvoid}}(C_NULL)
 
-                            if encoder != C_NULL
-                                # HEVC-encode the luminance and alpha channels
-                                iNal = Ref{Cint}(0)
-                                pNals = Ref{Ptr{Cvoid}}(C_NULL)
+                                    # version v4.0.0 broke the API
+                                    # version 4.1.0 restored the original API
+                                    # int x265_encoder_encode(x265_encoder* encoder, x265_nal** pp_nal, uint32_t* pi_nal, x265_picture* pic_in, x265_picture* pic_out);
 
-                                # version v4.0.0 broke the API
-                                # version 4.1.0 restored the original API
-                                # int x265_encoder_encode(x265_encoder* encoder, x265_nal** pp_nal, uint32_t* pi_nal, x265_picture* pic_in, x265_picture* pic_out);
-
-                                encoding = @elapsed stat = ccall(
-                                    (:x265_encoder_encode, libx265),
-                                    Cint,
-                                    (
-                                        Ptr{Cvoid},
-                                        Ref{Ptr{Cvoid}},
-                                        Ref{Cint},
-                                        Ptr{x265_picture},
-                                        Ptr{x265_picture},
-                                    ),
-                                    encoder,
-                                    pNals,
-                                    iNal,
-                                    picture,
-                                    C_NULL,
-                                )
-                                encoding *= 1000.0 # [ms]
-
-                                println(
-                                    "x265_encoder_encode::stat = $stat, iNal = ",
-                                    iNal[],
-                                    ", pNals($pNals): ",
-                                    pNals[],
-                                    "; elapsed: $encoding [ms]",
-                                )
-
-                                for idx = 1:iNal[]
-                                    nal = x265_nal(pNals[], idx)
-                                    # println("NAL #$idx: $nal")
-
-                                    resp = IOBuffer()
-
-                                    # the header
-                                    write(resp, Float32(req["timestamp"]))
-                                    write(resp, Int32(req["seq_id"]))
-                                    write(resp, Int32(2)) # 2 - video frame
-                                    write(resp, Float32(elapsed + encoding))
-
-                                    # the body
-                                    payload = Vector{UInt8}(undef, nal.sizeBytes)
-                                    unsafe_copyto!(
-                                        pointer(payload),
-                                        nal.payload,
-                                        nal.sizeBytes,
+                                    encoding = @elapsed stat = GC.@preserve luma alpha ccall(
+                                        (:x265_encoder_encode, libx265),
+                                        Cint,
+                                        (
+                                            Ptr{Cvoid},
+                                            Ref{Ptr{Cvoid}},
+                                            Ref{Cint},
+                                            Ptr{x265_picture},
+                                            Ptr{x265_picture},
+                                        ),
+                                        encoder,
+                                        pNals,
+                                        iNal,
+                                        picture,
+                                        C_NULL,
                                     )
-                                    write(resp, payload)
+                                    encoding *= 1000.0 # [ms]
 
-                                    put!(outgoing, resp)
+                                    println(
+                                        "x265_encoder_encode::stat = $stat, iNal = ",
+                                        iNal[],
+                                        ", pNals($pNals): ",
+                                        pNals[],
+                                        "; elapsed: $encoding [ms]",
+                                    )
 
-                                    # append the NAL unit to the Annex-B file
-                                    #write(annexb, payload)
+                                    for idx = 1:iNal[]
+                                        nal = x265_nal(pNals[], idx)
+                                        # println("NAL #$idx: $nal")
+
+                                        resp = IOBuffer()
+
+                                        # the header
+                                        write(resp, Float32(req["timestamp"]))
+                                        write(resp, Int32(req["seq_id"]))
+                                        write(resp, Int32(2)) # 2 - video frame
+                                        write(resp, Float32(elapsed + encoding))
+
+                                        # the body
+                                        payload = Vector{UInt8}(undef, nal.sizeBytes)
+                                        unsafe_copyto!(
+                                            pointer(payload),
+                                            nal.payload,
+                                            nal.sizeBytes,
+                                        )
+                                        write(resp, payload)
+
+                                        put!(outgoing, resp)
+
+                                        # append the NAL unit to the Annex-B file
+                                        #write(annexb, payload)
+                                    end
                                 end
                             end
                         end
 
                     catch e
                         println("Inner error: ", e)
-                    finally
-                        if islocked(video_mtx)
-                            unlock(video_mtx)
-                        end
                     end
                 end
             catch e
@@ -1682,421 +1721,382 @@ function ws_coroutine(ws, ids)
         end
     end
 
-    while true
-        data = websocket_receive_guarded(ws)
-        isnothing(data) && break
-        s = String(data)
+    try
+        while true
+            data = websocket_receive_guarded(ws)
+            isnothing(data) && break
+            s = String(data)
 
-        if s == ""
-            break
-        end
-
-        # ping back heartbeat messages
-        if occursin("[heartbeat]", s)
-            # @info "[ws] heartbeat"
-
-            xobject = get_dataset(datasetid, XOBJECTS, XLOCK)
-
-            if xobject.id == "" || has_error(xobject)
-                @error "$datasetid not found, closing a websocket coroutine."
-                websocket_send_guarded(ws, "[close]")
+            if s == ""
                 break
             end
 
-            if has_error(xobject)
-                @error "$datasetid: an error detected, closing a websocket coroutine."
-                websocket_send_guarded(ws, "[close]")
-                break
-            end
+            # ping back heartbeat messages
+            if occursin("[heartbeat]", s)
+                # @info "[ws] heartbeat"
 
-            update_timestamp(xobject)
-
-            try
-                put!(outgoing, s)
-            catch e
-                println(e)
-            finally
-                continue
-            end
-        end
-
-        #@info "Received: $s"
-
-        # convert the message into JSON
-        try
-            msg = JSON.parse(s)
-            @info msg
-
-            if msg["type"] == "realtime_image_spectrum"
-                # replace!(viewport_requests, msg)
-                push!(viewport_requests, msg) # there is too much lag
-                continue
-            end
-
-            if msg["type"] == "image"
                 xobject = get_dataset(datasetid, XOBJECTS, XLOCK)
 
                 if xobject.id == "" || has_error(xobject)
-                    error("$datasetid not found.")
+                    @error "$datasetid not found, closing a websocket coroutine."
+                    websocket_send_guarded(ws, "[close]")
+                    break
                 end
 
-                if !has_events(xobject)
-                    error("$datasetid: no events found.")
-                end
-
-                # check if x, y, energy are nothing
-                if isnothing(x) || isnothing(y) || isnothing(energy)
-                    x = xobject.x
-                    y = xobject.y
-                    energy = xobject.energy
-                end
-
-                # turn a msg into a rectangular ViewportSpectrum request
-                req = msg
-                req["image"] = true
-                req["beam"] = "square"
-
-                # set x1, x2, y1, y2 to the full FITS image; HINT: use "init_video" inner_width, inner_height, offsetx, offsety
-                req["x1"] = offsetx
-                req["x2"] = offsetx + inner_width - 1
-                req["y1"] = offsety
-                req["y2"] = offsety + inner_height - 1
-
-                elapsed = @elapsed image, spectrum = getViewportSpectrum(
-                    x,
-                    y,
-                    energy,
-                    req,
-                    getNumChannels(xobject.header),
-                )
-                elapsed *= 1000.0 # [ms]            
-
-                println("[getViewportSpectrum] elapsed: $elapsed [ms]")
-
-                Threads.@spawn begin
-                    if !isnothing(image)
-                        # send an image 
-                        resp = IOBuffer()
-
-                        # the header
-                        write(resp, Float32(req["timestamp"]))
-                        write(resp, Int32(0))
-                        write(resp, Int32(3)) # 3 - image refresh
-                        write(resp, Float32(elapsed))
-
-                        # the body
-                        write(resp, take!(image))
-
-                        put!(outgoing, resp)
-                    end
-
-                    if !isnothing(spectrum)
-                        # send a spectrum
-                        resp = IOBuffer()
-
-                        # the header
-                        write(resp, Float32(req["timestamp"]))
-                        write(resp, Int32(0))
-                        write(resp, Int32(4)) # 4 - full spectrum refresh
-                        write(resp, Float32(elapsed))
-
-                        # the body
-                        write(resp, take!(spectrum))
-
-                        put!(outgoing, resp)
-                    end
+                if has_error(xobject)
+                    @error "$datasetid: an error detected, closing a websocket coroutine."
+                    websocket_send_guarded(ws, "[close]")
+                    break
                 end
 
                 update_timestamp(xobject)
 
-                continue
-            end
-
-            # init_video
-            if msg["type"] == "init_video"
-                width = round(Integer, msg["width"])
-                height = round(Integer, msg["height"])
-                inner_width = round(Integer, msg["inner_width"])
-                inner_height = round(Integer, msg["inner_height"])
-                offsetx = 1 + round(Integer, msg["offsetx"])
-                offsety = 1 + round(Integer, msg["offsety"])
-                last_video_seq = msg["seq_id"]
-                last_frame = -1.0
-                bitrate = msg["bitrate"]
-                fps = round(Integer, msg["fps"])
-
-                xobject = get_dataset(datasetid, XOBJECTS, XLOCK)
-
-                if xobject.id == "" || has_error(xobject)
-                    error("$datasetid not found.")
-                end
-
-                if !has_events(xobject)
-                    error("$datasetid: no data found.")
-                end
-
-                # obtain an initial cube channel
-                frame_start = Float64(msg["frame_start"])
-                frame_end = Float64(msg["frame_end"])
-                frame = (frame_start + frame_end) / 2.0
-
                 try
-                    scale = get_image_scale(width, height, inner_width, inner_height)
-                catch e
-                    println(e)
-                    scale = 1.0
-                end
-
-                if scale < 1.0
-                    image_width = floor(Integer, scale * inner_width)
-                    image_height = floor(Integer, scale * inner_height)
-                    bDownsize = true
-                else
-                    image_width = inner_width
-                    image_height = inner_height
-                    bDownsize = false
-                end
-
-                println(
-                    "scale = $scale, image: $image_width x $image_height, bDownsize: $bDownsize",
-                )
-
-                dict = Dict(
-                    "type" => "init_video",
-                    "width" => image_width,
-                    "height" => image_height,
-                    "padded_width" => image_width,
-                    "padded_height" => image_height,
-                )
-
-                resp = JSON.json(dict)
-
-                put!(outgoing, resp)
-
-                # open a binary file for the Annex-B format, the filename containing image_width and image_height
-                #uuid = UUIDs.uuid4()
-                #fname = "/tmp/video-$uuid-$image_width-$image_height.h265"
-                #annexb = open(fname, "w")
-
-                begin
-                    try
-                        lock(video_mtx)
-
-                        # initialize the Kalman Filter
-                        filter = KalmanFilter(frame, true)
-                        ts = now()
-
-                        # upon success init the HEVC encoder
-                        param = ccall((:x265_param_alloc, libx265), Ptr{Cvoid}, ())
-
-                        if param == C_NULL
-                            @error "NULL x265_param"
-                            continue
-                        end
-
-                        # set default parameters
-                        ccall(
-                            (:x265_param_default_preset, libx265),
-                            Cvoid,
-                            (Ptr{Cvoid}, Cstring, Cstring),
-                            param,
-                            "superfast",
-                            "zerolatency",
-                        )
-
-                        # extra parameters
-
-                        # FPS
-                        stat = ccall(
-                            (:x265_param_parse, libx265),
-                            Cint,
-                            (Ptr{Cvoid}, Cstring, Cstring),
-                            param,
-                            "fps",
-                            #string(fps),
-                            "30",
-                        )
-
-                        if stat != 0
-                            @error "Cannot set FPS"
-                        end
-
-                        # bRepeatHeaders = 1
-                        stat = ccall(
-                            (:x265_param_parse, libx265),
-                            Cint,
-                            (Ptr{Cvoid}, Cstring, Ptr{Cvoid}),
-                            param,
-                            "repeat-headers",
-                            C_NULL,
-                        )
-
-                        if stat != 0
-                            @error "Cannot set repeat-headers"
-                        end
-
-                        # internalCsp = X265_CSP_I444
-                        stat = ccall(
-                            (:x265_param_parse, libx265),
-                            Cint,
-                            (Ptr{Cvoid}, Cstring, Cstring),
-                            param,
-                            "input-csp",
-                            "i444",
-                        )
-
-                        if stat != 0
-                            @error "Cannot set input-csp"
-                        end
-
-                        # set video resolution
-                        res = string(image_width) * "x" * string(image_height)
-                        stat = ccall(
-                            (:x265_param_parse, libx265),
-                            Cint,
-                            (Ptr{Cvoid}, Cstring, Cstring),
-                            param,
-                            "input-res",
-                            res,
-                        )
-
-                        if stat != 0
-                            @error "Cannot set input-res"
-                        end
-
-                        # set constant quality rate
-                        crf = Integer(28)
-                        stat = ccall(
-                            (:x265_param_parse, libx265),
-                            Cint,
-                            (Ptr{Cvoid}, Cstring, Cstring),
-                            param,
-                            "crf",
-                            string(crf),
-                        )
-
-                        if stat != 0
-                            @error "Cannot set CRF"
-                        end
-
-                        # x265 encoder
-                        encoder =
-                            ccall((encoder_open, libx265), Ptr{Cvoid}, (Ptr{Cvoid},), param)
-                        println("typeof(encoder): ", typeof(encoder), "; value: $encoder")
-
-                        if encoder == C_NULL
-                            @error "NULL x265_encoder"
-                            continue
-                        end
-
-                        # x265 picture
-                        picture = ccall((:x265_picture_alloc, libx265), Ptr{Cvoid}, ())
-                        println("typeof(picture): ", typeof(picture), "; value: $picture")
-
-                        if picture == C_NULL
-                            @error "NULL x265_picture"
-                            continue
-                        end
-
-                        ccall(
-                            (:x265_picture_init, libx265),
-                            Cvoid,
-                            (Ptr{Cvoid}, Ptr{Cvoid}),
-                            param,
-                            picture,
-                        )
-                    catch e
-                        println(e)
-                    finally
-                        unlock(video_mtx)
-                    end
-                end
-
-                continue
-            end
-
-            # end_video
-            if msg["type"] == "end_video"
-                # clean up x265
-                try
-                    lock(video_mtx)
-
-                    if encoder ≠ C_NULL
-                        # release the x265 encoder
-                        ccall((:x265_encoder_close, libx265), Cvoid, (Ptr{Cvoid},), encoder)
-                        encoder = C_NULL
-
-                        @info "cleaned up the x265 encoder"
-                    end
-
-                    if picture ≠ C_NULL
-                        # release the x265 picture structure
-                        ccall((:x265_picture_free, libx265), Cvoid, (Ptr{Cvoid},), picture)
-                        picture = C_NULL
-
-                        @info "cleaned up the x265 picture"
-                    end
-
-                    if param ≠ C_NULL
-                        # release the x265 parameters structure
-                        ccall((:x265_param_free, libx265), Cvoid, (Ptr{Cvoid},), param)
-                        param = C_NULL
-
-                        @info "cleaned up x265 parameters"
-                    end
-
-                    #close(annexb)
+                    put!(outgoing, s)
                 catch e
                     println(e)
                 finally
-                    unlock(video_mtx)
+                    continue
+                end
+            end
+
+            #@info "Received: $s"
+
+            # convert the message into JSON
+            try
+                msg = JSON.parse(s)
+                @info msg
+
+                if msg["type"] == "realtime_image_spectrum"
+                    # replace!(viewport_requests, msg)
+                    push!(viewport_requests, msg) # there is too much lag
+                    continue
                 end
 
-                continue
+                if msg["type"] == "image"
+                    xobject = get_dataset(datasetid, XOBJECTS, XLOCK)
+
+                    if xobject.id == "" || has_error(xobject)
+                        error("$datasetid not found.")
+                    end
+
+                    if !has_events(xobject)
+                        error("$datasetid: no events found.")
+                    end
+
+                    # check if x, y, energy are nothing
+                    if isnothing(x) || isnothing(y) || isnothing(energy)
+                        x = xobject.x
+                        y = xobject.y
+                        energy = xobject.energy
+                    end
+
+                    # turn a msg into a rectangular ViewportSpectrum request
+                    req = msg
+                    req["image"] = true
+                    req["beam"] = "square"
+
+                    # set x1, x2, y1, y2 to the full FITS image; HINT: use "init_video" inner_width, inner_height, offsetx, offsety
+                    req["x1"] = offsetx
+                    req["x2"] = offsetx + inner_width - 1
+                    req["y1"] = offsety
+                    req["y2"] = offsety + inner_height - 1
+
+                    elapsed = @elapsed image, spectrum = getViewportSpectrum(
+                        x,
+                        y,
+                        energy,
+                        req,
+                        getNumChannels(xobject.header),
+                    )
+                    elapsed *= 1000.0 # [ms]            
+
+                    println("[getViewportSpectrum] elapsed: $elapsed [ms]")
+
+                    Threads.@spawn begin
+                        if !isnothing(image)
+                            # send an image 
+                            resp = IOBuffer()
+
+                            # the header
+                            write(resp, Float32(req["timestamp"]))
+                            write(resp, Int32(0))
+                            write(resp, Int32(3)) # 3 - image refresh
+                            write(resp, Float32(elapsed))
+
+                            # the body
+                            write(resp, take!(image))
+
+                            put!(outgoing, resp)
+                        end
+
+                        if !isnothing(spectrum)
+                            # send a spectrum
+                            resp = IOBuffer()
+
+                            # the header
+                            write(resp, Float32(req["timestamp"]))
+                            write(resp, Int32(0))
+                            write(resp, Int32(4)) # 4 - full spectrum refresh
+                            write(resp, Float32(elapsed))
+
+                            # the body
+                            write(resp, take!(spectrum))
+
+                            put!(outgoing, resp)
+                        end
+                    end
+
+                    update_timestamp(xobject)
+
+                    continue
+                end
+
+                # init_video
+                if msg["type"] == "init_video"
+                    width = round(Integer, msg["width"])
+                    height = round(Integer, msg["height"])
+                    inner_width = round(Integer, msg["inner_width"])
+                    inner_height = round(Integer, msg["inner_height"])
+                    offsetx = 1 + round(Integer, msg["offsetx"])
+                    offsety = 1 + round(Integer, msg["offsety"])
+
+                    check_image_range(
+                        offsetx,
+                        offsetx + inner_width - 1,
+                        offsety,
+                        offsety + inner_height - 1,
+                    )
+
+                    last_video_seq = msg["seq_id"]
+                    last_frame = -1.0
+                    bitrate = msg["bitrate"]
+                    fps = round(Integer, msg["fps"])
+
+                    xobject = get_dataset(datasetid, XOBJECTS, XLOCK)
+
+                    if xobject.id == "" || has_error(xobject)
+                        error("$datasetid not found.")
+                    end
+
+                    if !has_events(xobject)
+                        error("$datasetid: no data found.")
+                    end
+
+                    # obtain an initial cube channel
+                    frame_start = Float64(msg["frame_start"])
+                    frame_end = Float64(msg["frame_end"])
+                    frame = (frame_start + frame_end) / 2.0
+
+                    try
+                        scale = get_image_scale(width, height, inner_width, inner_height)
+                    catch e
+                        println(e)
+                        scale = 1.0
+                    end
+
+                    if scale < 1.0
+                        image_width = max(1, floor(Integer, scale * inner_width))
+                        image_height = max(1, floor(Integer, scale * inner_height))
+                        bDownsize = true
+                    else
+                        image_width = inner_width
+                        image_height = inner_height
+                        bDownsize = false
+                    end
+
+                    println(
+                        "scale = $scale, image: $image_width x $image_height, bDownsize: $bDownsize",
+                    )
+
+                    dict = Dict(
+                        "type" => "init_video",
+                        "width" => image_width,
+                        "height" => image_height,
+                        "padded_width" => image_width,
+                        "padded_height" => image_height,
+                    )
+
+                    resp = JSON.json(dict)
+
+                    put!(outgoing, resp)
+
+                    # open a binary file for the Annex-B format, the filename containing image_width and image_height
+                    #uuid = UUIDs.uuid4()
+                    #fname = "/tmp/video-$uuid-$image_width-$image_height.h265"
+                    #annexb = open(fname, "w")
+
+                    begin
+                        # a previous video might not have been ended
+                        release_encoder()
+
+                        lock(video_mtx)
+
+                        try
+                            # initialize the Kalman Filter
+                            filter = KalmanFilter(frame, true)
+                            ts = now()
+
+                            # upon success init the HEVC encoder
+                            param = ccall((:x265_param_alloc, libx265), Ptr{Cvoid}, ())
+
+                            if param == C_NULL
+                                @error "NULL x265_param"
+                                continue
+                            end
+
+                            # set default parameters
+                            ccall(
+                                (:x265_param_default_preset, libx265),
+                                Cvoid,
+                                (Ptr{Cvoid}, Cstring, Cstring),
+                                param,
+                                "superfast",
+                                "zerolatency",
+                            )
+
+                            # extra parameters
+
+                            # FPS
+                            stat = ccall(
+                                (:x265_param_parse, libx265),
+                                Cint,
+                                (Ptr{Cvoid}, Cstring, Cstring),
+                                param,
+                                "fps",
+                                #string(fps),
+                                "30",
+                            )
+
+                            if stat != 0
+                                @error "Cannot set FPS"
+                            end
+
+                            # bRepeatHeaders = 1
+                            stat = ccall(
+                                (:x265_param_parse, libx265),
+                                Cint,
+                                (Ptr{Cvoid}, Cstring, Ptr{Cvoid}),
+                                param,
+                                "repeat-headers",
+                                C_NULL,
+                            )
+
+                            if stat != 0
+                                @error "Cannot set repeat-headers"
+                            end
+
+                            # internalCsp = X265_CSP_I444
+                            stat = ccall(
+                                (:x265_param_parse, libx265),
+                                Cint,
+                                (Ptr{Cvoid}, Cstring, Cstring),
+                                param,
+                                "input-csp",
+                                "i444",
+                            )
+
+                            if stat != 0
+                                @error "Cannot set input-csp"
+                            end
+
+                            # set video resolution
+                            res = string(image_width) * "x" * string(image_height)
+                            stat = ccall(
+                                (:x265_param_parse, libx265),
+                                Cint,
+                                (Ptr{Cvoid}, Cstring, Cstring),
+                                param,
+                                "input-res",
+                                res,
+                            )
+
+                            if stat != 0
+                                @error "Cannot set input-res"
+                            end
+
+                            # set constant quality rate
+                            crf = Integer(28)
+                            stat = ccall(
+                                (:x265_param_parse, libx265),
+                                Cint,
+                                (Ptr{Cvoid}, Cstring, Cstring),
+                                param,
+                                "crf",
+                                string(crf),
+                            )
+
+                            if stat != 0
+                                @error "Cannot set CRF"
+                            end
+
+                            # x265 encoder
+                            encoder =
+                                ccall((encoder_open, libx265), Ptr{Cvoid}, (Ptr{Cvoid},), param)
+                            println("typeof(encoder): ", typeof(encoder), "; value: $encoder")
+
+                            if encoder == C_NULL
+                                @error "NULL x265_encoder"
+                                continue
+                            end
+
+                            encoder_size = (image_width, image_height)
+
+                            # x265 picture
+                            picture = ccall((:x265_picture_alloc, libx265), Ptr{Cvoid}, ())
+                            println("typeof(picture): ", typeof(picture), "; value: $picture")
+
+                            if picture == C_NULL
+                                @error "NULL x265_picture"
+                                continue
+                            end
+
+                            ccall(
+                                (:x265_picture_init, libx265),
+                                Cvoid,
+                                (Ptr{Cvoid}, Ptr{Cvoid}),
+                                param,
+                                picture,
+                            )
+                        catch e
+                            println(e)
+                        finally
+                            unlock(video_mtx)
+                        end
+                    end
+
+                    continue
+                end
+
+                # end_video
+                if msg["type"] == "end_video"
+                    release_encoder()
+                    continue
+                end
+
+                # realtime streaming video frame requests
+                if msg["type"] == "video"
+                    # replace!(video_requests, msg)
+                    push!(video_requests, msg)
+                    continue
+                end
+            catch e
+                println("ws_coroutine::$e")
+                # @error "ws_coroutine::" exception = (e, catch_backtrace())
             end
 
-            # realtime streaming video frame requests
-            if msg["type"] == "video"
-                # replace!(video_requests, msg)
-                push!(video_requests, msg)
-                continue
-            end
-        catch e
-            println("ws_coroutine::$e")
-            # @error "ws_coroutine::" exception = (e, catch_backtrace())
         end
+    finally
+        # always clean up, even if the connection has been lost
+        close(outgoing)
+        close(viewport_requests)
+        close(video_requests)
 
-    end
+        wait(sent_task)
+        wait(realtime)
+        wait(video)
 
-    close(outgoing)
-    wait(sent_task)
-
-    close(viewport_requests)
-    wait(realtime)
-
-    close(video_requests)
-    wait(video)
-
-    # clean up x265
-    if encoder ≠ C_NULL
-        # release the x265 encoder
-        ccall((:x265_encoder_close, libx265), Cvoid, (Ptr{Cvoid},), encoder)
-
-        @info "cleaned up the x265 encoder"
-    end
-
-    if picture ≠ C_NULL
-        # release the x265 picture structure
-        ccall((:x265_picture_free, libx265), Cvoid, (Ptr{Cvoid},), picture)
-
-        @info "cleaned up the x265 picture"
-    end
-
-    if param ≠ C_NULL
-        # release the x265 parameters structure
-        ccall((:x265_param_free, libx265), Cvoid, (Ptr{Cvoid},), param)
-
-        @info "cleaned up x265 parameters"
+        release_encoder()
     end
 
     @info "$datasetid will now close " ws
@@ -2142,11 +2142,36 @@ function ws_handle(ws)
     ws_gatekeeper(req, ws)
 end
 
+# The local version can browse the whole filesystem: protect it from malicious websites opened in the
+# same web browser (DNS rebinding, cross-origin WebSockets). There is nothing to gain from a visitor's
+# browser in the public version, where a reverse proxy may also rewrite the Host.
+function is_request_allowed(request)
+    LOCAL_VERSION || return true
+
+    host = HTTP.header(request, "Host", "")
+    origin = HTTP.header(request, "Origin", "")
+
+    return is_host_allowed(host) && (origin == "" || is_origin_allowed(origin, host))
+end
+
 function http_handle(stream::HTTP.Stream)
+    if !is_request_allowed(stream.message)
+        println(
+            "rejecting a request; Host: $(HTTP.header(stream.message, "Host", "")), Origin: $(HTTP.header(stream.message, "Origin", ""))",
+        )
+        HTTP.closeread(stream)
+        return respond(
+            stream,
+            403,
+            "Forbidden. If this host name belongs to this server restart it with --allow-host <name>",
+        )
+    end
+
     if HTTP.WebSockets.isupgrade(stream.message)
         HTTP.WebSockets.upgrade(
             ws_handle,
             stream;
+            maxframesize=MAX_WS_MESSAGE,
             check_origin=(req, origin) -> true,
         )
     else
@@ -2168,11 +2193,14 @@ end
 function main(args=ARGS)
     global CONFIG_FILE, HTTP_PORT, LOCAL_VERSION, TIMEOUT
     global XHOME, XCACHE, DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_HOME, LOGS
+    global ALLOW_PRIVATE_URLS
     global atom_db, host, running, gc_task, http_server
 
     parsed_args = parse_commandline(args)
     CONFIG_FILE = parsed_args["config"]
     HTTP_PORT = parsed_args["port"]
+    ALLOW_PRIVATE_URLS = parsed_args["allow-private-urls"]
+    append!(ALLOWED_HOSTS, parsed_args["allow-host"])
 
     try
         conf = ConfParse(CONFIG_FILE)
@@ -2185,6 +2213,18 @@ function main(args=ARGS)
 
         try
             LOCAL_VERSION = parse(Bool, retrieve(conf, "xwebql", "local"))
+        catch
+        end
+
+        try
+            ALLOW_PRIVATE_URLS |= parse(Bool, retrieve(conf, "xwebql", "allow_private_urls"))
+        catch
+        end
+
+        try
+            # a comma-separated value is returned as a vector
+            hosts = retrieve(conf, "xwebql", "allow_host")
+            append!(ALLOWED_HOSTS, strip.(hosts isa AbstractString ? split(hosts, ",") : hosts))
         catch
         end
 
@@ -2242,7 +2282,8 @@ function main(args=ARGS)
     println("DATASET TIMEOUT: $(TIMEOUT)s")
     println("Point your browser to http://localhost:$HTTP_PORT")
     println(
-        "Press CTRL+C or send SIGINT to exit. Alternatively point your browser to http://localhost:$HTTP_PORT/exit",
+        "Press CTRL+C or send SIGINT to exit." *
+        (LOCAL_VERSION ? " Alternatively point your browser to http://localhost:$HTTP_PORT/exit" : ""),
     )
 
     host = Sockets.IPv4(0)

@@ -1,3 +1,8 @@
+// file names may contain any characters
+function escape_html(text) {
+    return $("<div></div>").text(text).html();
+}
+
 function goto_url(url) {
     window.location.href = url;
 }
@@ -34,12 +39,12 @@ function show_directory_contents(response) {
         if (dirs[i] != "")
             dir += '/' + dirs[i];
 
-        var cmd = "fetch_directory(\"" + dir + "\")";
+        const target = dir;
 
         $("#breadcrumb").append($("<li></li>")
             .attr("class", "breadcrumb-item")
             .append($("<a></a>")
-                .attr("onclick", cmd)
+                .on("click", () => fetch_directory(target))
                 .css("cursor", "pointer")
                 .text(dirs[i])));
     }
@@ -76,29 +81,24 @@ function show_directory_contents(response) {
         if (dir == "")
             dir = "/";
 
-        var cmd = "fetch_directory(\"" + dir + "\")";
+        const target = dir;
 
         $("#tbody").append($("<tr></tr>")
             .css("cursor", "pointer")
-            .attr("onclick", cmd)
+            .on("click", () => fetch_directory(target))
             .html("<td><span class=\"glyphicon glyphicon-level-up\"></span>&nbsp;&nbsp;" + ".." + "</td><td></td><td></td>"));
     }
 
     //list directories first
     for (let i = 0; i < filelist.length; i++) {
         if (filelist[i].type == "dir") {
-            var cmd;
-
-            if (loc == "/")
-                cmd = "fetch_directory('" + loc + filelist[i].name.replace(/'/g, "\\'") + "')";
-            else
-                cmd = "fetch_directory('" + loc + '/' + filelist[i].name.replace(/'/g, "\\'") + "')";
+            const target = (loc == "/" ? "" : loc) + '/' + filelist[i].name;
 
             //class=\"text-right\"
             $("#tbody").append($("<tr></tr>")
                 .css("cursor", "pointer")
-                .attr("onclick", cmd)
-                .html("<td><span class=\"glyphicon glyphicon-folder-open\"></span>&nbsp;&nbsp;" + filelist[i].name + "</td><td></td><td>" + filelist[i].last_modified + "</td>"));
+                .on("click", () => fetch_directory(target))
+                .html("<td><span class=\"glyphicon glyphicon-folder-open\"></span>&nbsp;&nbsp;" + escape_html(filelist[i].name) + "</td><td></td><td>" + filelist[i].last_modified + "</td>"));
         }
     }
 
@@ -110,14 +110,13 @@ function show_directory_contents(response) {
 
             var name = filename.substr(0, filename.lastIndexOf('.'));
             var ext = filename.substr(filename.lastIndexOf('.') + 1);
-            var url = "/xwebql/events.html?dir=" + encodeURIComponent(path) + "&ext=" + encodeURIComponent(ext) + "&filename=" + encodeURIComponent(name);
-            var tmp = "goto_url('" + url.replace(/'/g, "\\'") + "')";
+            const url = "/xwebql/events.html?dir=" + encodeURIComponent(path) + "&ext=" + encodeURIComponent(ext) + "&filename=" + encodeURIComponent(name);
 
             //style=\"color: inherit\"
             $("#tbody").append($("<tr></tr>")
                 .css("cursor", "pointer")
-                .attr("onclick", tmp)
-                .html("<td><p href=\"" + url + "\"><span class=\"glyphicon glyphicon-open-file\"></span>&nbsp;&nbsp;" + filelist[i].name + "</p></td><td>" + numeral(filelist[i].size).format('0. bd') + "</td><td>" + filelist[i].last_modified + "</td>"));
+                .on("click", () => goto_url(url))
+                .html("<td><p><span class=\"glyphicon glyphicon-open-file\"></span>&nbsp;&nbsp;" + escape_html(filelist[i].name) + "</p></td><td>" + numeral(filelist[i].size).format('0. bd') + "</td><td>" + filelist[i].last_modified + "</td>"));
         }
     }
 
