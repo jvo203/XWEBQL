@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-10-27.0";
+    return "JS2026-12-23.0";
 }
 
 function uuidv4() {
@@ -7577,6 +7577,7 @@ function go_to_atomdb() {
     var delta = 0.5; // [keV]    
     var unit = "keV";
 
+    // NOTE: keep http, www.atomdb.org has no valid TLS certificate (checked 2026-12)
     var url = "http://www.atomdb.org/Webguide/wavelength_region.php" + "?wvl=" + ene + "&wvlunit=" + unit + "&wvr=" + delta + "&ems=1.e-18&teunit=" + unit;
 
     var win = window.open(url, '_blank');
