@@ -114,7 +114,7 @@ DB_HOME = "/home"
 
 const VERSION_MAJOR = 1
 const VERSION_MINOR = 0
-const VERSION_SUB = 34
+const VERSION_SUB = 35
 
 const SERVER_STRING =
     "XWEBQL v" *
@@ -450,7 +450,7 @@ function gracefullyShutdown(http::HTTP.Stream)
 
     # not for the public; an <img src="http://localhost:8080/exit"> in another website does not count either
     if !LOCAL_VERSION ||
-       HTTP.header(http.message, "Sec-Fetch-Site", "none") in ("cross-site", "same-site")
+        HTTP.header(http.message, "Sec-Fetch-Site", "none") in ("cross-site", "same-site")
         return respond(http, 404, "Not Found")
     end
 
@@ -2296,7 +2296,7 @@ function main(args=ARGS)
     println("Point your browser to http://localhost:$HTTP_PORT")
     println(
         "Press CTRL+C or send SIGINT to exit." *
-        (LOCAL_VERSION ? " Alternatively point your browser to http://localhost:$HTTP_PORT/exit" : ""),
+            (LOCAL_VERSION ? " Alternatively point your browser to http://localhost:$HTTP_PORT/exit" : ""),
     )
 
     host = Sockets.IPv4(0)
