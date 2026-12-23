@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-10-27.0";
+    return "JS2026-12-23.0";
 }
 
 function uuidv4() {
@@ -1348,7 +1348,7 @@ async function fetch_image_spectrum(_datasetId, fetch_data, add_timestamp) {
             show_not_found();
         }
 
-        if (xmlhttp.readyState == 4 && xmlhttp.status == 500) {
+        if (xmlhttp.readyState == 4 && (xmlhttp.status == 502 || xmlhttp.status == 504)) {
             if (dataset_timeout != -1) {
                 window.clearTimeout(dataset_timeout);
                 dataset_timeout = -1;
@@ -6567,15 +6567,12 @@ async function open_websocket_connection(_datasetId, index) {
                             let start = performance.now();
 
                             if (streaming && videoFrame != null) {
-                                var img = videoFrame.img;
                                 var data, fill;
 
                                 if (theme == "dark")
                                     fill = 0;
                                 else
                                     fill = 255;
-
-                                var data;
 
                                 try {
                                     // contouring
@@ -6591,10 +6588,11 @@ async function open_websocket_connection(_datasetId, index) {
                                     console.log(e);
                                 };
 
-                                var img = new ImageData(data, videoFrame.width, videoFrame.height);
-                                videoFrame.img = img;
-
-                                requestAnimationFrame(process_video);
+                                // skip the frames that could not be decoded
+                                if (data !== undefined && data.length > 0) {
+                                    videoFrame.img = new ImageData(data, videoFrame.width, videoFrame.height);
+                                    requestAnimationFrame(process_video);
+                                }
                             }
                             else {
                                 try {
@@ -7577,6 +7575,7 @@ function go_to_atomdb() {
     var delta = 0.5; // [keV]    
     var unit = "keV";
 
+    // NOTE: keep http, www.atomdb.org has no valid TLS certificate (checked 2026-12)
     var url = "http://www.atomdb.org/Webguide/wavelength_region.php" + "?wvl=" + ene + "&wvlunit=" + unit + "&wvr=" + delta + "&ems=1.e-18&teunit=" + unit;
 
     var win = window.open(url, '_blank');
@@ -7722,14 +7721,6 @@ function process_video() {
     }
 }
 
-function stripHTML(html) {
-    try {
-        return $("<p>" + html + "</p>").text(); // jQuery does the heavy lifting
-    } catch (_) {
-        return html;
-    }
-}
-
 function screen_line(line, search) {
     if (search != '') {
         if (line.ion.toLowerCase().indexOf(search) == -1)
@@ -7754,7 +7745,7 @@ function display_lines() {
     // get the search term (if any)
     var searchTerm = '';
     try {
-        searchTerm = stripHTML(document.getElementById('searchInput').value.toLowerCase()).trim();
+        searchTerm = document.getElementById('searchInput').value.toLowerCase().trim();
     } catch (_) { }
 
     var svg = d3.select("#BackSVG");
