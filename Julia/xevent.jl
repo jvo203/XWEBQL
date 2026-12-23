@@ -261,23 +261,12 @@ function get_or_insert_dataset(dataset::XDataSet, xobjects, xlock)
     end
 end
 
+# returns an empty dataset (id == "") if it is not in memory
 function get_dataset(datasetid::String, xobjects, xlock)::XDataSet
-    local dataset::XDataSet
-
-    lock(xlock)
-
-    try
-        dataset = xobjects[datasetid]
-    catch e
-        dataset = XDataSet()
-        println("Failed to retrieve a dataset: $e")
-    finally
-        unlock(xlock)
+    lock(xlock) do
+        return get(XDataSet, xobjects, datasetid)
     end
-
-    return dataset
 end
-
 
 function get_progress(xobject::XDataSet)
     progress = 0.0
@@ -953,29 +942,14 @@ function getHeader(
         "CRVAL2 = $CRVAL2, CDELT2 = $CDELT2, CRPIX2 = $CRPIX2, CUNIT2 = $CUNIT2, CTYPE2 = $CTYPE2",
     )
 
-    # adjust the CRPIX1 and CRPIX2
-    # CRPIX1 = CRPIX1 - x1 + 1
-    # CRPIX2 = CRPIX2 - y1 + 1
-
     # re-base the axes 1 and 2
     OFFSETX = x1 - 1
     OFFSETY = y1 - 1
 
-    # get the ra at x1    
-    ra = CRVAL1 + (x1 - CRPIX1) * CDELT1
-
-    # get the dec at y1
-    dec = CRVAL2 + (y1 - CRPIX2) * CDELT2
-
-    println("ra = $ra, dec = $dec")
-
-    # re-base CRPIX1 and CRPIX2
-    CRPIX1 = (x2 - x1 + 1) / 2
-    CRPIX2 = (y2 - y1 + 1) / 2
-
-    # re-base CRVAL1 and CRVAL2
-    CRVAL1 = ra - (1 - CRPIX1) * CDELT1
-    CRVAL2 = dec - (1 - CRPIX2) * CDELT2
+    # only the reference pixel moves: CRVAL must stay at the reference point
+    # because a TAN projection is not linear in RA / Dec
+    CRPIX1 = CRPIX1 - OFFSETX
+    CRPIX2 = CRPIX2 - OFFSETY
 
     # manually create the third axis
     CRPIX3 = Float32(1.0) # first fix CRPIX3
@@ -1047,6 +1021,9 @@ function getHeader(
 
     # manually override the number of axes
     new_header["NAXIS"] = 3
+    # default_header() lists the dimensions in the reverse order
+    new_header["NAXIS1"] = size(pixels, 1)
+    new_header["NAXIS2"] = size(pixels, 2)
     new_header["NAXIS3"] = NAXIS3
 
     set_comment!(new_header, "NAXIS1", "width")

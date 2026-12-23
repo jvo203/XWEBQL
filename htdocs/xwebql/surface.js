@@ -131,31 +131,27 @@ function getCoordinateAxisInfo(axis) {
 }
 
 function getFitsPixelAtSurfacePoint(xFraction, yFraction) {
-    const image = imageContainer;
-    const bounds = image.image_bounding_dims;
+    const bounds = imageContainer.image_bounding_dims;
     const imageX = bounds.x1 + (1 - xFraction) * (bounds.width - 1);
     const imageY = bounds.y1 + (1 - yFraction) * (bounds.height - 1);
 
-    return {
-        x: imageX * fitsData.width / image.width,
-        y: imageY * fitsData.height / image.height
-    };
+    return image2pix(imageX, imageY);
 }
 
 function formatSurfaceCoordinate(axisInfo, pixel) {
     if (axisInfo.longitude && fitsData.CDELT1 != null) {
         try {
             if (axisInfo.label === 'RA' && coordsFmt !== 'DMS') {
-                return x2hms(pixel.x);
+                return x2hms(pixel.x, pixel.y);
             }
-            return x2dms(pixel.x);
+            return x2dms(pixel.x, pixel.y);
         } catch (_) {
         }
     }
 
     if (!axisInfo.longitude && fitsData.CDELT2 != null) {
         try {
-            return y2dms(pixel.y);
+            return y2dms(pixel.x, pixel.y);
         } catch (_) {
         }
     }

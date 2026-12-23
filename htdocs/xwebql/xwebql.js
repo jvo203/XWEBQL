@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-23.0";
+    return "JS2026-12-23.1";
 }
 
 function uuidv4() {
@@ -2107,11 +2107,21 @@ function display_dataset_info() {
     else
       xradec = new Array(null, null);*/
 
+    // the image centre
+    let centre = [null, null];
+
+    try {
+        centre = pix2sky((fitsData.width - 1) / 2, (fitsData.height - 1) / 2);
+    }
+    catch (err) {
+        console.log(err);
+    }
+
     if (fitsData.CTYPE1.indexOf("RA") > -1 || fitsData.CTYPE1.indexOf("GLON") > -1 || fitsData.CTYPE1.indexOf("ELON") > -1)
-        xradec[0] = (fitsData.CRVAL1 + (fitsData.width / 2 - fitsData.CRPIX1) * fitsData.CDELT1) / toDegrees;
+        xradec[0] = centre[0];
 
     if (fitsData.CTYPE2.indexOf("DEC") > -1 || fitsData.CTYPE2.indexOf("GLAT") > -1 || fitsData.CTYPE2.indexOf("ELAT") > -1)
-        xradec[1] = (fitsData.CRVAL2 + (fitsData.height - fitsData.height / 2 - fitsData.CRPIX2) * fitsData.CDELT2) / toDegrees;
+        xradec[1] = centre[1];
 
     try {
         d3.select("#information").remove();
@@ -4439,25 +4449,56 @@ function webgl_image_renderer(gl, width, height) {
     image.loopId = requestAnimationFrame(image_rendering_loop);
 }
 
-function x2hms(x) {
-    if (fitsData.CDELT1 != null)
-        return RadiansPrintHMS((fitsData.CRVAL1 + (x - fitsData.CRPIX1) * fitsData.CDELT1) / toDegrees);
-    else
-        throw "CDELT1 is not available";
+// converts image coordinates (0-based, y pointing up) to [longitude, latitude] in radians
+function pix2sky(x, y) {
+    if (fitsData.CDELT1 == null || fitsData.CDELT2 == null)
+        throw "CDELT1/CDELT2 are not available";
+
+    // FITS pixels are 1-based
+    let dx = (x + 1 - fitsData.CRPIX1) * fitsData.CDELT1;
+    let dy = (y + 1 - fitsData.CRPIX2) * fitsData.CDELT2;
+
+    let lon = (fitsData.CRVAL1 + dx) / toDegrees;
+    let lat = (fitsData.CRVAL2 + dy) / toDegrees;
+
+    // the inverse gnomonic projection
+    if (fitsData.CTYPE1.indexOf("TAN") > -1 && fitsData.CTYPE2.indexOf("TAN") > -1) {
+        let xi = dx / toDegrees;
+        let eta = dy / toDegrees;
+        let lon0 = fitsData.CRVAL1 / toDegrees;
+        let lat0 = fitsData.CRVAL2 / toDegrees;
+        let denom = Math.cos(lat0) - eta * Math.sin(lat0);
+
+        lon = lon0 + Math.atan2(xi, denom);
+        lat = Math.atan2(Math.sin(lat0) + eta * Math.cos(lat0), Math.hypot(xi, denom));
+    }
+
+    // wrap the longitude to [0, 360) degrees
+    lon = lon % (2 * Math.PI);
+    if (lon < 0)
+        lon += 2 * Math.PI;
+
+    return [lon, lat];
+}
+
+// converts a position within the (downsized) image to the coordinates expected by pix2sky()
+function image2pix(x, y) {
+    return {
+        x: x * (fitsData.width - 1) / Math.max(imageContainer.width - 1, 1),
+        y: y * (fitsData.height - 1) / Math.max(imageContainer.height - 1, 1)
+    };
+}
+
+function x2hms(x, y) {
+    return RadiansPrintHMS(pix2sky(x, y)[0]);
 };
 
-function x2dms(x) {
-    if (fitsData.CDELT1 != null)
-        return RadiansPrintDMS((fitsData.CRVAL1 + (x - fitsData.CRPIX1) * fitsData.CDELT1) / toDegrees);
-    else
-        throw "CDELT1 is not available";
+function x2dms(x, y) {
+    return RadiansPrintDMS(pix2sky(x, y)[0]);
 };
 
-function y2dms(y) {
-    if (fitsData.CDELT2 != null)
-        return RadiansPrintDMS((fitsData.CRVAL2 + (y - fitsData.CRPIX2) * fitsData.CDELT2) / toDegrees);
-    else
-        throw "CDELT2 is not available";
+function y2dms(x, y) {
+    return RadiansPrintDMS(pix2sky(x, y)[1]);
 };
 
 function display_gridlines() {
@@ -4537,18 +4578,19 @@ function display_gridlines() {
                 var image_bounding_dims = image.image_bounding_dims;
 
                 var tmp = image_bounding_dims.x1 + d * (image_bounding_dims.width - 1);
-                var orig_x = tmp * fitsData.width / image.width;
+                // the labels are drawn along the top edge
+                var pix = image2pix(tmp, image_bounding_dims.y1 + image_bounding_dims.height - 1);
 
                 try {
                     if (fitsData.CTYPE1.indexOf("RA") > -1) {
                         if (coordsFmt == 'DMS')
-                            return x2dms(orig_x);
+                            return x2dms(pix.x, pix.y);
                         else
-                            return x2hms(orig_x);
+                            return x2hms(pix.x, pix.y);
                     }
 
                     if (fitsData.CTYPE1.indexOf("GLON") > -1 || fitsData.CTYPE1.indexOf("ELON") > -1)
-                        return x2dms(orig_x);
+                        return x2dms(pix.x, pix.y);
                 }
                 catch (err) {
                     console.log(err);
@@ -4586,18 +4628,19 @@ function display_gridlines() {
                 var image_bounding_dims = image.image_bounding_dims;
 
                 var tmp = image_bounding_dims.x1 + d * (image_bounding_dims.width - 1);
-                var orig_x = tmp * fitsData.width / image.width;
+                // the labels are drawn along the bottom edge
+                var pix = image2pix(tmp, image_bounding_dims.y1);
 
                 try {
                     if (fitsData.CTYPE1.indexOf("RA") > -1) {
                         if (coordsFmt == 'DMS')
-                            return x2dms(orig_x);
+                            return x2dms(pix.x, pix.y);
                         else
-                            return x2hms(orig_x);
+                            return x2hms(pix.x, pix.y);
                     }
 
                     if (fitsData.CTYPE1.indexOf("GLON") > -1 || fitsData.CTYPE1.indexOf("ELON") > -1)
-                        return x2dms(orig_x);
+                        return x2dms(pix.x, pix.y);
                 }
                 catch (err) {
                     console.log(err);
@@ -4637,10 +4680,11 @@ function display_gridlines() {
                 var image_bounding_dims = image.image_bounding_dims;
 
                 var tmp = image_bounding_dims.y1 + d * (image_bounding_dims.height - 1);
-                var orig_y = tmp * fitsData.height / image.height;
+                // the labels are drawn along the right edge
+                var pix = image2pix(image_bounding_dims.x1 + image_bounding_dims.width - 1, tmp);
 
                 try {
-                    return y2dms(orig_y);
+                    return y2dms(pix.x, pix.y);
                 }
                 catch (err) {
                     console.log(err);
@@ -5253,25 +5297,25 @@ function setup_image_selection() {
 
                 if (fitsData.CTYPE1.indexOf("RA") > -1) {
                     if (coordsFmt == 'DMS')
-                        raText = 'α: ' + x2dms(orig_x);
+                        raText = 'α: ' + x2dms(orig_x, orig_y);
                     else
-                        raText = 'α: ' + x2hms(orig_x);
+                        raText = 'α: ' + x2hms(orig_x, orig_y);
                 }
 
                 if (fitsData.CTYPE1.indexOf("GLON") > -1)
-                    raText = 'l: ' + x2dms(orig_x);
+                    raText = 'l: ' + x2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE1.indexOf("ELON") > -1)
-                    raText = 'λ: ' + x2dms(orig_x);
+                    raText = 'λ: ' + x2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("DEC") > -1)
-                    decText = 'δ: ' + y2dms(orig_y);
+                    decText = 'δ: ' + y2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("GLAT") > -1)
-                    decText = 'b: ' + y2dms(orig_y);
+                    decText = 'b: ' + y2dms(orig_x, orig_y);
 
                 if (fitsData.CTYPE2.indexOf("ELAT") > -1)
-                    decText = 'β: ' + y2dms(orig_y);
+                    decText = 'β: ' + y2dms(orig_x, orig_y);
 
                 d3.select("#ra").text(raText);
                 d3.select("#dec").text(decText);
