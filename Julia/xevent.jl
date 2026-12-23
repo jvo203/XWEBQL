@@ -261,23 +261,12 @@ function get_or_insert_dataset(dataset::XDataSet, xobjects, xlock)
     end
 end
 
+# returns an empty dataset (id == "") if it is not in memory
 function get_dataset(datasetid::String, xobjects, xlock)::XDataSet
-    local dataset::XDataSet
-
-    lock(xlock)
-
-    try
-        dataset = xobjects[datasetid]
-    catch e
-        dataset = XDataSet()
-        println("Failed to retrieve a dataset: $e")
-    finally
-        unlock(xlock)
+    lock(xlock) do
+        return get(XDataSet, xobjects, datasetid)
     end
-
-    return dataset
 end
-
 
 function get_progress(xobject::XDataSet)
     progress = 0.0
@@ -1047,6 +1036,9 @@ function getHeader(
 
     # manually override the number of axes
     new_header["NAXIS"] = 3
+    # default_header() lists the dimensions in the reverse order
+    new_header["NAXIS1"] = size(pixels, 1)
+    new_header["NAXIS2"] = size(pixels, 2)
     new_header["NAXIS3"] = NAXIS3
 
     set_comment!(new_header, "NAXIS1", "width")
