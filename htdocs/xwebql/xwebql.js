@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-23.0";
+    return "JS2026-12-23.1";
 }
 
 function uuidv4() {
