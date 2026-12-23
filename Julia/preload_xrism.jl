@@ -43,23 +43,29 @@ function get_dataset_url(dataset)
            HTTP.escapeuri(dataset)
 end
 
-function poll_progress(dataset)
+# the server identifies datasets by a UUID (derived from the file location), not by the file name
+function get_dataset_id(html::AbstractString)
+    m = match(r"data-datasetId='([^']+)'", html)
+    return isnothing(m) ? nothing : String(m.captures[1])
+end
+
+function poll_progress(datasetid)
     strURL =
         "http://" *
         host *
         ":" *
         string(port) *
         "/xwebql/progress/" *
-        HTTP.escapeuri(dataset)
+        HTTP.escapeuri(datasetid)
 
     # use a POST request to poll the progress
-    resp = HTTP.post(strURL)
+    resp = HTTP.post(strURL; status_exception=false)
     #println(resp)
 
     if resp.status == 200
         return JSON.parse(String(resp.body))["progress"]
     else
-        println("Error polling progress: ", resp)
+        println("Error polling progress: HTTP $(resp.status) $(String(resp.body))")
         return nothing
     end
 end
@@ -68,11 +74,18 @@ function preload_dataset(dataset, url)
     local progress
 
     # access the XWEBQL
-    resp = HTTP.get(url)
+    resp = HTTP.get(url; status_exception=false)
 
     # check the HTTP response code
     if resp.status != 200
-        println(resp)
+        println("cannot open $(dataset): HTTP $(resp.status) $(String(resp.body))")
+        return
+    end
+
+    datasetid = get_dataset_id(String(resp.body))
+
+    if isnothing(datasetid)
+        println("cannot find the dataset id of $(dataset) in the XWEBQL page")
         return
     end
 
@@ -85,7 +98,7 @@ function preload_dataset(dataset, url)
 
     # repeatedly poll for progress
     while true
-        progress = poll_progress(dataset)
+        progress = poll_progress(datasetid)
 
         if isnothing(progress)
             println("\nno progress")

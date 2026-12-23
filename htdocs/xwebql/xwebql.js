@@ -1,5 +1,5 @@
 function get_js_version() {
-    return "JS2026-12-23.1";
+    return "JS2026-12-23.2";
 }
 
 function uuidv4() {
@@ -1221,35 +1221,51 @@ async function poll_progress(datasetId) {
     var url = 'progress/' + encodeURIComponent(datasetId);
 
     xmlhttp.onreadystatechange = function () {
-        if (xmlhttp.readyState == 4 && xmlhttp.status == 404) {
-            console.log("poll_progress: dataset not found.");
-        };
+        if (xmlhttp.readyState != 4)
+            return;
 
-        if (xmlhttp.readyState == 4 && xmlhttp.status == 202) {
-            console.log("Server not ready, long-polling progress again after 250 ms.");
-            setTimeout(function () {
-                poll_progress(datasetId);
-            }, 250);
-        }
+        switch (xmlhttp.status) {
+            case 200: {
+                var data = xmlhttp.response;
+                console.log("poll_progress: data:", data);
 
-        if (xmlhttp.readyState == 4 && xmlhttp.status == 200) {
-            var data = xmlhttp.response;
-            console.log("poll_progress: data:", data);
+                try {
+                    process_progress_event(data);
 
-            try {
-                process_progress_event(data);
-
-                // if (data.total == 0 || data.running != data.total)
-                if (data.progress == 0 || data.progress < 100.0)
+                    if (data.progress < 100.0)
+                        setTimeout(function () {
+                            poll_progress(datasetId);
+                        }, 250);
+                } catch (e) {
+                    console.log(e, data);
                     setTimeout(function () {
                         poll_progress(datasetId);
                     }, 250);
-            } catch (e) {
-                console.log(e, data);
+                }
+                break;
+            }
+
+            case 404:
+                // the dataset does not exist (or has been removed from the server), stop polling
+                console.log("poll_progress: dataset not found.");
+                break;
+
+            case 500:
+                // the server failed to load the dataset, stop polling
+                // (the image request reports the error to the user)
+                console.log("poll_progress: the server failed to load the dataset.");
+                d3.select("#progress-bar")
+                    .attr("class", "progress-bar progress-bar-danger")
+                    .style("width", "100%")
+                    .html("&nbsp;loading failed");
+                break;
+
+            default:
+                // a network failure (status 0) or a reverse proxy error (e.g. 502, 504): try again later
+                console.log("poll_progress: connection error:", xmlhttp.status, ", polling progress again after 1 second.");
                 setTimeout(function () {
                     poll_progress(datasetId);
-                }, 250);
-            }
+                }, 1000);
         }
     }
 
