@@ -114,7 +114,7 @@ DB_HOME = "/home"
 
 const VERSION_MAJOR = 1
 const VERSION_MINOR = 0
-const VERSION_SUB = 37
+const VERSION_SUB = 38
 
 const SERVER_STRING =
     "XWEBQL v" *
@@ -125,7 +125,7 @@ const SERVER_STRING =
         string(VERSION_SUB)
 
 const WASM_VERSION = "26.12.23.0"
-const VERSION_STRING = "J/SV2026-12-23.2-BETA"
+const VERSION_STRING = "J/SV2026-12-24.0-BETA"
 
 const ZFP_HIGH_PRECISION = 16
 const ZFP_MEDIUM_PRECISION = 11
@@ -1006,7 +1006,9 @@ function streamXEvents(http::HTTP.Stream)
         "var idleWindow = -1;",
         "var WASM = null;",
         "window.onresize = resizeMe;",
-        "window.onbeforeunload = close_websocket_connection;",
+        # use 'pagehide', not 'beforeunload': the latter also fires when a mailto or a download link
+        # is clicked, permanently closing the WebSocket of a page that stays open
+        "window.addEventListener('pagehide', function (event) { if (!event.persisted) close_websocket_connection(); });",
         "mainRenderer(); </script>\n",
     )
 
