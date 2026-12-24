@@ -1006,7 +1006,9 @@ function streamXEvents(http::HTTP.Stream)
         "var idleWindow = -1;",
         "var WASM = null;",
         "window.onresize = resizeMe;",
-        "window.onbeforeunload = close_websocket_connection;",
+        # use 'pagehide', not 'beforeunload': the latter also fires when a mailto or a download link
+        # is clicked, permanently closing the WebSocket of a page that stays open
+        "window.addEventListener('pagehide', function (event) { if (!event.persisted) close_websocket_connection(); });",
         "mainRenderer(); </script>\n",
     )
 
